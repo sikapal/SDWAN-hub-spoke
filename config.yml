@@ -1,0 +1,323 @@
+# =====================================================================
+# SD-WAN hub-and-spoke lab - pfSense CE 2.7.2 on VMware Workstation 17
+# Author: Lucien Chwofoh Sikapa
+#
+# Reference file that documents the configuration applied through the
+# pfSense web interface and console. It is NOT a pfSense import file:
+# pfSense stores its real configuration in /cf/conf/config.xml.
+#
+# Pre-shared keys and admin passwords are deliberately left out.
+# =====================================================================
+
+lab:
+  name: SD-WAN hub-and-spoke with dual-ISP failover
+  topology: hub-and-spoke (1 hub, 2 spokes)
+  firewall_image: pfSense CE 2.7.2-RELEASE (amd64), FreeBSD 14
+  hypervisor: VMware Workstation 17.6.4
+  host: Windows laptop, Intel Core i5-1145G7, 8 GB RAM
+  disk_conversion: "VBoxManage clonemedium disk pfsense.vdi pfsense.vmdk --format VMDK"
+  vm_guest_os: Other > FreeBSD 14 64-bit
+  vm_disk_type: SATA (existing disk, keep existing format)
+  nic_naming: "adapter 1 = em0, adapter 2 = em1, ... (Intel e1000 emulation)"
+  addressing:
+    isp_links: 100.64.0.0/10 (RFC 6598, /30 per link)
+    lans: 192.168.0.0/16 (RFC 1918, /24 per site)
+    tunnels: 10.0.0.0/8 (/30 per tunnel)
+
+# ---------------------------------------------------------------------
+# VMware virtual networks
+# ---------------------------------------------------------------------
+vmware_networks:
+  host_only:
+    - name: VMnet1
+      subnet: 192.168.10.0/24
+      dhcp: false
+      site: HQ
+      windows_adapter_ip: 192.168.10.50/24   # no default gateway
+    - name: VMnet2
+      subnet: 192.168.20.0/24
+      dhcp: false
+      site: B1
+      windows_adapter_ip: 192.168.20.50/24   # management only
+    - name: VMnet3
+      subnet: 192.168.30.0/24
+      dhcp: false
+      site: B2
+      windows_adapter_ip: 192.168.30.50/24   # management only
+  lan_segments: [ISP1, ISP2, ISP1-B1, ISP2-B1, ISP1-B2, ISP2-B2]
+
+# ---------------------------------------------------------------------
+# Virtual machines
+# ---------------------------------------------------------------------
+vms:
+  INTERNET:     { ram_mb: 512,  role: ISP1 + ISP2 routers and simulated Internet }
+  pfSense-HQ:   { ram_mb: 1024, role: hub firewall }
+  pfSense-B1:   { ram_mb: 768,  role: spoke firewall, branch 1 }
+  pfSense-B2:   { ram_mb: 768,  role: spoke firewall, branch 2 }
+  PC-B1:        { ram_mb: 256,  os: Alpine Linux virtual ISO (live), network: VMnet2 }
+  PC-B2:        { ram_mb: 256,  os: Alpine Linux virtual ISO (live), network: VMnet3 }
+  windows_host: { role: HQ client and admin PC, network: VMnet1 }
+
+# ---------------------------------------------------------------------
+# INTERNET VM (ISP simulator)
+# ---------------------------------------------------------------------
+internet:
+  hostname: INTERNET
+  interfaces:
+    - { name: WAN,  nic: em0, vmware: "Adapter 1 / LAN Segment ISP1",    ip: 100.64.1.1/30, link: HQ ISP1 }
+    - { name: LAN,  nic: em1, vmware: "Adapter 2 / LAN Segment ISP2",    ip: 100.64.2.1/30, link: HQ ISP2 }
+    - { name: OPT1, nic: em2, vmware: "Adapter 3 / LAN Segment ISP1-B1", ip: 100.64.1.5/30, link: B1 ISP1 }
+    - { name: OPT2, nic: em3, vmware: "Adapter 4 / LAN Segment ISP2-B1", ip: 100.64.2.5/30, link: B1 ISP2 }
+    - { name: OPT3, nic: em4, vmware: "Adapter 5 / LAN Segment ISP1-B2", ip: 100.64.1.9/30, link: B2 ISP1 }
+    - { name: OPT4, nic: em5, vmware: "Adapter 6 / LAN Segment ISP2-B2", ip: 100.64.2.9/30, link: B2 ISP2 }
+  all_interfaces:
+    gateway: none
+    block_private_networks: false
+    block_bogon_networks: false
+  virtual_ips:   # Firewall > Virtual IPs > IP Alias, interface Localhost
+    - { address: 8.8.8.8/32, use: monitor IP for ISP1 }
+    - { address: 1.1.1.1/32, use: monitor IP for ISP2 }
+    - { address: 9.9.9.9/32, use: test destination (never a monitor IP) }
+  system_advanced_firewall_nat:
+    disable_all_packet_filtering: true   # pure router: no firewall, no NAT
+  static_routes: none   # every customer link is directly connected
+
+# ---------------------------------------------------------------------
+# Settings shared by HQ, B1 and B2
+# ---------------------------------------------------------------------
+common_firewall_settings: &common
+  dns: 8.8.8.8
+  timezone: Africa/Douala
+  wan_interfaces:
+    block_private_networks: false
+    block_bogon_networks: false
+  gateway_monitoring: &monitoring   # System > Routing > Gateways > Display Advanced
+    latency_thresholds_ms: { low: 200, high: 500 }
+    packet_loss_thresholds_pct: { low: 10, high: 20 }
+    probe_interval_ms: 500
+    loss_interval_ms: 1000
+    time_period_ms: 5000        # default 60 s delays detection; must exceed 2 x (500 + 1000)
+    alert_interval_ms: 1000     # default
+  monitor_ips:
+    WANGW: 8.8.8.8
+    WAN2_GW: 1.1.1.1
+  gateway_groups:
+    WAN_FAILOVER:
+      tier1: WANGW
+      tier2: WAN2_GW
+      trigger: Packet Loss or High Latency
+  default_gateway_ipv4: WAN_FAILOVER
+  system_advanced_misc:
+    state_killing_on_gateway_failure: kill states for gateways that go down
+    skip_rules_when_gateway_down: true
+  outbound_nat:
+    mode: hybrid    # automatic rules for WAN and WAN2 + manual "Do not NAT" on VTIs
+    do_not_nat_on_each_vti:
+      source: 192.168.0.0/16
+      destination: 192.168.0.0/16
+  ipsec_advanced:
+    filter_mode: Filter IPsec VTI and Transport on assigned interfaces, block all tunnel mode traffic
+  ipsec_phase1_defaults: &p1
+    ike_version: IKEv2
+    protocol: IPv4
+    authentication: Mutual PSK
+    my_identifier: My IP address
+    peer_identifier: Peer IP address
+    pre_shared_key: "<one key per tunnel, identical on both ends - not stored here>"
+    encryption: { algorithm: AES, key_length: 256 }
+    hash: SHA256
+    dh_group: 14 (2048 bit)
+    child_sa_start_action: Initiate at start
+    child_sa_close_action: Restart/Reconnect
+    dead_peer_detection: { enabled: true, delay_s: 10, max_failures: 5 }
+  ipsec_phase2_defaults: &p2
+    mode: Routed (VTI)
+    protocol: ESP
+    encryption: { algorithm: AES, key_length: 256 }
+    hash: SHA256
+    pfs_group: 14 (2048 bit)
+    keep_alive: ping the P2 remote address
+  vti_interfaces:
+    ipv4_configuration: none     # address comes from Phase 2
+  vti_firewall_rule:             # on EVERY VTI tab, both ends; IPsec tab stays empty
+    description: Allow tunnel
+    action: pass
+    family: IPv4
+    protocol: any
+    source: any
+    destination: any
+
+# ---------------------------------------------------------------------
+# HQ (hub)
+# ---------------------------------------------------------------------
+hq:
+  <<: *common
+  hostname: HQ
+  web_gui: https://192.168.10.1
+  interfaces:
+    WAN:  { nic: em0, vmware: LAN Segment ISP1, ip: 100.64.1.2/30, gateway: { name: WANGW,   ip: 100.64.1.1 } }
+    LAN:  { nic: em1, vmware: VMnet1,           ip: 192.168.10.1/24, dhcp_server: false }
+    WAN2: { nic: em2, vmware: LAN Segment ISP2, ip: 100.64.2.2/30, gateway: { name: WAN2_GW, ip: 100.64.2.1 } }
+  static_routes:
+    # pin each tunnel endpoint to its ISP
+    - { destination: 100.64.1.6/32,  gateway: WANGW,   description: To B1 over ISP1 (tunnel B1-A) }
+    - { destination: 100.64.2.6/32,  gateway: WAN2_GW, description: To B1 over ISP2 (tunnel B1-B) }
+    - { destination: 100.64.1.10/32, gateway: WANGW,   description: To B2 over ISP1 (tunnel B2-A) }
+    - { destination: 100.64.2.10/32, gateway: WAN2_GW, description: To B2 over ISP2 (tunnel B2-B) }
+    # return path for branch-to-branch transit
+    - { destination: 192.168.20.0/24, gateway: VTI_B1_A_VTIV4, description: Branch 1 LAN (transit replies) }
+    - { destination: 192.168.30.0/24, gateway: VTI_B2_A_VTIV4, description: Branch 2 LAN (transit replies) }
+  ipsec_tunnels:
+    - { p1: { <<: *p1, description: To-B1-A (ISP1), interface: WAN,  remote_gateway: 100.64.1.6 },
+        p2: { <<: *p2, description: To-B1-A VTI, local_network: 10.0.1.1/30, remote_address: 10.0.1.2 },
+        vti: { interface: VTI_B1_A, gateway: VTI_B1_A_VTIV4, monitor_ip: 10.0.1.2 } }
+    - { p1: { <<: *p1, description: To-B1-B (ISP2), interface: WAN2, remote_gateway: 100.64.2.6 },
+        p2: { <<: *p2, description: To-B1-B VTI, local_network: 10.0.2.1/30, remote_address: 10.0.2.2 },
+        vti: { interface: VTI_B1_B, gateway: VTI_B1_B_VTIV4, monitor_ip: 10.0.2.2 } }
+    - { p1: { <<: *p1, description: To-B2-A (ISP1), interface: WAN,  remote_gateway: 100.64.1.10 },
+        p2: { <<: *p2, description: To-B2-A VTI, local_network: 10.0.3.1/30, remote_address: 10.0.3.2 },
+        vti: { interface: VTI_B2_A, gateway: VTI_B2_A_VTIV4, monitor_ip: 10.0.3.2 } }
+    - { p1: { <<: *p1, description: To-B2-B (ISP2), interface: WAN2, remote_gateway: 100.64.2.10 },
+        p2: { <<: *p2, description: To-B2-B VTI, local_network: 10.0.4.1/30, remote_address: 10.0.4.2 },
+        vti: { interface: VTI_B2_B, gateway: VTI_B2_B_VTIV4, monitor_ip: 10.0.4.2 } }
+  vti_gateway_monitoring: *monitoring
+  vpn_gateway_groups:
+    VPN_B1: { tier1: VTI_B1_A_VTIV4, tier2: VTI_B1_B_VTIV4, trigger: Packet Loss or High Latency }
+    VPN_B2: { tier1: VTI_B2_A_VTIV4, tier2: VTI_B2_B_VTIV4, trigger: Packet Loss or High Latency }
+  firewall_rules:
+    LAN:   # top to bottom, below the anti-lockout rule
+      - { order: 1, source: LAN subnets, destination: 192.168.20.0/24, gateway: VPN_B1, description: To Branch 1 via VPN_B1 }
+      - { order: 2, source: LAN subnets, destination: 192.168.30.0/24, gateway: VPN_B2, description: To Branch 2 via VPN_B2 }
+      - { order: 3, source: LAN subnets, destination: any, gateway: WAN_FAILOVER, description: Default allow LAN to any }
+    VTI_B1_A:
+      - { order: 1, source: 192.168.20.0/24, destination: 192.168.30.0/24, gateway: VPN_B2, description: B1 to B2 via the hub }
+      - { order: 2, rule: Allow tunnel }
+    VTI_B1_B:
+      - { order: 1, source: 192.168.20.0/24, destination: 192.168.30.0/24, gateway: VPN_B2, description: B1 to B2 via the hub }
+      - { order: 2, rule: Allow tunnel }
+    VTI_B2_A:
+      - { order: 1, source: 192.168.30.0/24, destination: 192.168.20.0/24, gateway: VPN_B1, description: B2 to B1 via the hub }
+      - { order: 2, rule: Allow tunnel }
+    VTI_B2_B:
+      - { order: 1, source: 192.168.30.0/24, destination: 192.168.20.0/24, gateway: VPN_B1, description: B2 to B1 via the hub }
+      - { order: 2, rule: Allow tunnel }
+    IPsec: []   # keep empty
+
+# ---------------------------------------------------------------------
+# Branch 1 (spoke)
+# ---------------------------------------------------------------------
+b1:
+  <<: *common
+  hostname: B1
+  web_gui: https://192.168.20.1
+  interfaces:
+    WAN:  { nic: em0, vmware: LAN Segment ISP1-B1, ip: 100.64.1.6/30, gateway: { name: WANGW,   ip: 100.64.1.5 } }
+    LAN:  { nic: em1, vmware: VMnet2,              ip: 192.168.20.1/24, dhcp_server: false }
+    WAN2: { nic: em2, vmware: LAN Segment ISP2-B1, ip: 100.64.2.6/30, gateway: { name: WAN2_GW, ip: 100.64.2.5 } }
+  static_routes:
+    - { destination: 100.64.1.2/32, gateway: WANGW,   description: To HQ over ISP1 (tunnel A) }
+    - { destination: 100.64.2.2/32, gateway: WAN2_GW, description: To HQ over ISP2 (tunnel B) }
+  ipsec_tunnels:
+    - { p1: { <<: *p1, description: To-HQ-A (ISP1), interface: WAN,  remote_gateway: 100.64.1.2 },
+        p2: { <<: *p2, description: To-HQ-A VTI, local_network: 10.0.1.2/30, remote_address: 10.0.1.1 },
+        vti: { interface: VTI_HQ_A, gateway: VTI_HQ_A_VTIV4, monitor_ip: 10.0.1.1 } }
+    - { p1: { <<: *p1, description: To-HQ-B (ISP2), interface: WAN2, remote_gateway: 100.64.2.2 },
+        p2: { <<: *p2, description: To-HQ-B VTI, local_network: 10.0.2.2/30, remote_address: 10.0.2.1 },
+        vti: { interface: VTI_HQ_B, gateway: VTI_HQ_B_VTIV4, monitor_ip: 10.0.2.1 } }
+  vti_gateway_monitoring: *monitoring
+  vpn_gateway_groups:
+    VPN_HQ: { tier1: VTI_HQ_A_VTIV4, tier2: VTI_HQ_B_VTIV4, trigger: Packet Loss or High Latency }
+  firewall_rules:
+    LAN:
+      - { order: 1, source: LAN subnets, destination: 192.168.10.0/24, gateway: VPN_HQ, description: To HQ }
+      - { order: 2, source: LAN subnets, destination: 192.168.30.0/24, gateway: VPN_HQ, description: To Branch 2 via the hub }
+      - { order: 3, source: LAN subnets, destination: any, gateway: WAN_FAILOVER, description: Default allow LAN to any }
+    VTI_HQ_A: [ { order: 1, rule: Allow tunnel } ]
+    VTI_HQ_B: [ { order: 1, rule: Allow tunnel } ]
+    IPsec: []
+
+# ---------------------------------------------------------------------
+# Branch 2 (spoke)
+# ---------------------------------------------------------------------
+b2:
+  <<: *common
+  hostname: B2
+  web_gui: https://192.168.30.1
+  interfaces:
+    WAN:  { nic: em0, vmware: LAN Segment ISP1-B2, ip: 100.64.1.10/30, gateway: { name: WANGW,   ip: 100.64.1.9 } }
+    LAN:  { nic: em1, vmware: VMnet3,              ip: 192.168.30.1/24, dhcp_server: false }
+    WAN2: { nic: em2, vmware: LAN Segment ISP2-B2, ip: 100.64.2.10/30, gateway: { name: WAN2_GW, ip: 100.64.2.9 } }
+  static_routes:
+    - { destination: 100.64.1.2/32, gateway: WANGW,   description: To HQ over ISP1 (tunnel A) }
+    - { destination: 100.64.2.2/32, gateway: WAN2_GW, description: To HQ over ISP2 (tunnel B) }
+  ipsec_tunnels:
+    - { p1: { <<: *p1, description: To-HQ-A (ISP1), interface: WAN,  remote_gateway: 100.64.1.2 },
+        p2: { <<: *p2, description: To-HQ-A VTI, local_network: 10.0.3.2/30, remote_address: 10.0.3.1 },
+        vti: { interface: VTI_HQ_A, gateway: VTI_HQ_A_VTIV4, monitor_ip: 10.0.3.1 } }
+    - { p1: { <<: *p1, description: To-HQ-B (ISP2), interface: WAN2, remote_gateway: 100.64.2.2 },
+        p2: { <<: *p2, description: To-HQ-B VTI, local_network: 10.0.4.2/30, remote_address: 10.0.4.1 },
+        vti: { interface: VTI_HQ_B, gateway: VTI_HQ_B_VTIV4, monitor_ip: 10.0.4.1 } }
+  vti_gateway_monitoring: *monitoring
+  vpn_gateway_groups:
+    VPN_HQ: { tier1: VTI_HQ_A_VTIV4, tier2: VTI_HQ_B_VTIV4, trigger: Packet Loss or High Latency }
+  firewall_rules:
+    LAN:
+      - { order: 1, source: LAN subnets, destination: 192.168.10.0/24, gateway: VPN_HQ, description: To HQ }
+      - { order: 2, source: LAN subnets, destination: 192.168.20.0/24, gateway: VPN_HQ, description: To Branch 1 via the hub }
+      - { order: 3, source: LAN subnets, destination: any, gateway: WAN_FAILOVER, description: Default allow LAN to any }
+    VTI_HQ_A: [ { order: 1, rule: Allow tunnel } ]
+    VTI_HQ_B: [ { order: 1, rule: Allow tunnel } ]
+    IPsec: []
+
+# ---------------------------------------------------------------------
+# Test clients
+# ---------------------------------------------------------------------
+clients:
+  PC-B1:   # Alpine runs from the ISO: retype after every reboot (login root, no password)
+    commands:
+      - ip link set eth0 up
+      - ip addr add 192.168.20.10/24 dev eth0
+      - ip route add default via 192.168.20.1
+      - ping -c 3 192.168.20.1
+  PC-B2:
+    commands:
+      - ip link set eth0 up
+      - ip addr add 192.168.30.10/24 dev eth0
+      - ip route add default via 192.168.30.1
+      - ping -c 3 192.168.30.1
+  windows_host:   # Command Prompt as administrator
+    ip: 192.168.10.50/24
+    default_gateway: none
+    modes:
+      management:   # to open the branch web interfaces
+        vmnet2_vmnet3_adapters: enabled
+        commands:
+          - route delete 192.168.20.0
+          - route delete 192.168.30.0
+      test:         # for pings and failover scenarios
+        vmnet2_vmnet3_adapters: disabled
+        commands:
+          - route -p add 192.168.20.0 mask 255.255.255.0 192.168.10.1
+          - route -p add 192.168.30.0 mask 255.255.255.0 192.168.10.1
+          - route -p add 9.9.9.9 mask 255.255.255.255 192.168.10.1
+          - netsh advfirewall firewall add rule name="Lab ICMP" protocol=icmpv4:8,any dir=in action=allow
+
+# ---------------------------------------------------------------------
+# Failover tests (cut = uncheck "Connected" on the INTERNET VM adapter)
+# ---------------------------------------------------------------------
+tests:
+  probes:
+    - ping 192.168.20.10 -t -w 1000   # HQ to B1 through the overlay
+    - ping 9.9.9.9 -t -w 1000         # HQ Internet
+    - ping 192.168.30.10              # from PC-B1: B1 to B2 through the hub
+  internet_adapters: { 1: HQ ISP1, 2: HQ ISP2, 3: B1 ISP1, 4: B1 ISP2, 5: B2 ISP1, 6: B2 ISP2 }
+  scenarios:
+    - { id: 1, name: Normal operation,      cut: [],      expected: "path 192.168.10.1 > 10.0.1.2 > 192.168.20.10, all gateways Online" }
+    - { id: 2, name: HQ loses ISP1,         cut: [1],     expected: "Internet and HQ-B1/B2 move to ISP2 / tunnels B; B1-B2 transit stops (return route uses tunnel A)" }
+    - { id: 3, name: Branch 1 loses ISP1,   cut: [3],     expected: "HQ-B1 moves to tunnel B, B1 Internet to ISP2; B1-B2 transit stops" }
+    - { id: 4, name: National ISP1 outage,  cut: [1,3,5], expected: "every site and every tunnel moves to ISP2" }
+    - { id: 5, name: Backup link failure,   cut: [4],     expected: "no interruption; WAN2_GW and VTI_HQ_B Offline on B1" }
+    - { id: 6, name: Branch to branch,      cut: [],      expected: "PC-B1 reaches PC-B2; captures on VTI_B1_A and VTI_B2_A show requests and replies" }
+    - { id: 7, name: Failback,              cut: [],      expected: "ISP1 and tunnels A return; if a tunnel A stays Offline: Status > IPsec > Connect P1 and P2s" }
+    - { id: 8, name: Known limit,           cut: [1,4],   expected: "HQ-B1 lost although both sites keep Internet (no cross tunnels)" }
+  measurement: "with -w 1000 each lost request ~ 1 s of interruption"
